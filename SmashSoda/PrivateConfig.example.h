@@ -3,7 +3,7 @@
 // Copy this file to PrivateConfig.h and replace the empty values before building.
 // PrivateConfig.h is ignored by Git and compiled into the local executable.
 namespace SmashSodaBuildConfig {
-    inline constexpr char Version[] = "7.0.4";
+    inline constexpr char Version[] = "8.0.0";
 
     // The HTTP library receives these as separate host, port, secure, and route values.
     inline constexpr char ApiDomain[] = "soda-arcade.com";
