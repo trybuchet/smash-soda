@@ -8,6 +8,7 @@
 #include "ConfirmPopupWidget.h"
 #include "PopupWidgetEdit.h"
 #include "Widget.h"
+#include "GuestConnectionWidget.h"
 #include "../services/ThemeController.h"
 #include "../models/Theme.h"
 
@@ -25,6 +26,8 @@ private:
 	void renderVIPGuests();
 
 	void guestItem(Guest& guest);
+	// Second row line: bitrate, video resent, decode time and a latency sparkline.
+	void guestNetLine(const std::vector<GuestNetSample>& history, const GuestNetVerdict& verdict);
 
 	// Dependency injection
 	Hosting& _hosting;

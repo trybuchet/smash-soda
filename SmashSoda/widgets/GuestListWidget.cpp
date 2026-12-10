@@ -36,6 +36,55 @@ void GuestListWidget::guestItem(Guest& guest) {
 
 }
 
+void GuestListWidget::guestNetLine(const std::vector<GuestNetSample>& history, const GuestNetVerdict& verdict) {
+
+    using namespace GuestNetThresholds;
+    Theme* theme = ThemeController::getInstance().getActiveTheme();
+    float uiScale = ThemeController::getInstance().getUiScale();
+    if (uiScale <= 0.0f) {
+        uiScale = 1.0f;
+    }
+
+    ImGui::PushFont(AppFonts::input);
+    if (history.empty()) {
+        ImGui::TextColored(theme->formHelpText, "Measuring connection...");
+        ImGui::PopFont();
+        return;
+    }
+
+    auto levelOf = [](float value, float warn, float bad) {
+        if (value >= bad) return GuestNetVerdict::Level::Bad;
+        if (value >= warn) return GuestNetVerdict::Level::Warning;
+        return GuestNetVerdict::Level::Good;
+    };
+    const ImVec4 muted = theme->formHelpText;
+    const float gap = 6.0f * uiScale;
+
+    ImGui::TextColored(muted, "%.1f Mbps", history.back().bitrateMbps);
+    ImGui::SameLine(0, gap);
+    ImGui::TextColored(
+        verdict.resentPercent >= resentWarnPercent ? GuestConnectionWidget::levelColour(levelOf(verdict.resentPercent, resentWarnPercent, resentBadPercent)) : muted,
+        "%.1f%% resent", verdict.resentPercent);
+    ImGui::SameLine(0, gap);
+    const GuestNetVerdict::Level decodeLevel = (std::max)(
+        levelOf(verdict.decodeMs, decodeWarnMs, decodeBadMs),
+        levelOf(static_cast<float>(verdict.queuedFrames), static_cast<float>(queuedWarn), static_cast<float>(queuedBad)));
+    ImGui::TextColored(
+        decodeLevel != GuestNetVerdict::Level::Good ? GuestConnectionWidget::levelColour(decodeLevel) : muted,
+        "dec %.0f ms", verdict.decodeMs);
+
+    const ImVec2 sparkSize(60.0f * uiScale, 14.0f * uiScale);
+    ImGui::SameLine(0, gap * 2.0f);
+    // Leave room for the row's right margin; skip the sparkline when the window is too narrow.
+    if (ImGui::GetContentRegionAvail().x - 55.0f * uiScale >= sparkSize.x) {
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetTextLineHeight() - sparkSize.y) * 0.5f);
+        GuestConnectionWidget::sparkline(history, sparkSize, 60.0f);
+    } else {
+        ImGui::Dummy(ImVec2(0, 0));
+    }
+    ImGui::PopFont();
+}
+
 void GuestListWidget::renderOnlineGuests() {
 
     Theme* theme = ThemeController::getInstance().getActiveTheme();
@@ -91,6 +140,8 @@ void GuestListWidget::renderOnlineGuests() {
         bool allowKeyboardInput = _guests[i].allowKeyboardInput;
 
         m = _hosting.getMetrics(_guests[i].id);
+        const std::vector<GuestNetSample> netHistory = GuestList::instance.getNetHistory(_guests[i].id);
+        const GuestNetVerdict netVerdict = guestNetVerdict(netHistory);
 
         filterTextStr = _filterText;
         if (!filterTextStr.empty()) {
@@ -110,7 +161,11 @@ void GuestListWidget::renderOnlineGuests() {
         guestItem(_guests[i]);
 
         ImGui::SameLine();
-        if (m.congested == 2) {
+        if (!netHistory.empty()) {
+            // Coloured by the overall verdict, as in the connection panel.
+            ImGui::PushStyleColor(ImGuiCol_Text, GuestConnectionWidget::levelColour(netVerdict.level));
+        }
+        else if (m.congested == 2) {
             ImGui::PushStyleColor(ImGuiCol_Text, theme->negative);
         }
         else if (m.congested == 1) {
@@ -170,10 +225,14 @@ void GuestListWidget::renderOnlineGuests() {
             ImGui::SameLine();
             ImGui::Image(AppIcons::hotseat, ImVec2(16, 16), ImVec2(0, 0), ImVec2(1, 1), theme->panelText);
         }
+        // Ends the icon line, which may finish on a pending SameLine.
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        guestNetLine(netHistory, netVerdict);
         ImGui::Unindent(10);
 
         ImGui::Dummy(ImVec2(0.0f, 5.0f));
         ImGui::EndGroup();
+        const float rowHeight = (std::max)(48.0f, ImGui::GetItemRectSize().y);
 
         ImGui::SetCursorPos(cursor);
 
@@ -181,7 +240,10 @@ void GuestListWidget::renderOnlineGuests() {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.3f, 0.3f, 0.3f, 0.1f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.3f, 0.3f, 0.3f, 0.5f));
 
-        ImGui::Button((string("##") + to_string(i + 1)).c_str(), ImVec2(size.x - 45, 48));
+        ImGui::Button((string("##") + to_string(i + 1)).c_str(), ImVec2(size.x - 45, rowHeight));
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            GuestConnectionWidget::open(_guests[i]);
+        }
 
         ImGui::PopStyleColor(3);
 
@@ -194,6 +256,12 @@ void GuestListWidget::renderOnlineGuests() {
             ImGui::Text("%s", name.c_str());
             ImGui::Dummy(ImVec2(0.0f, 10.0f));
             ImGui::PushStyleColor(ImGuiCol_Text, theme->panelText);
+
+            if (ImGui::Selectable("Connection details")) {
+                GuestConnectionWidget::open(_guests[i]);
+            }
+
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
 
             if (ImGui::MenuItem("Allow keyboard input", nullptr, allowKeyboardInput)) {
                 _hosting.setGuestInputPermissions(userID, !allowKeyboardInput, _guests[i].allowMouseInput);

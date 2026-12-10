@@ -73,9 +73,16 @@ private:
 	void releaseScaledRenderTarget();
 	ID3D11Texture2D* scaleTexture(ID3D11Texture2D* source);
 
+	// NoNewFrame (timeout or cursor-only update) is normal; only Failed means
+	// the capture method itself is not working.
+	enum class CaptureResult { Submitted, NoNewFrame, Failed };
+
 	HMONITOR getMonitorHandle();
 	bool captureScreenWGC(ParsecDSO* ps);
-	bool captureScreenDupl(ParsecDSO* ps);
+	CaptureResult captureScreenDupl(ParsecDSO* ps);
+	void releaseHeldFrame();
+	bool ensureFrameCopy(ID3D11Texture2D* source);
+	void resetAutoCapture();
 
 	mutex _mutex;
 
@@ -88,7 +95,12 @@ private:
 	IDXGIOutputDuplication* _deskDupl = nullptr;
 
 	D3D11_TEXTURE2D_DESC d3TexDesc, _desc;
+	// Smash Soda's own copy of the latest desktop frame. The duplication surface
+	// belongs to Windows and is overwritten once its frame is released.
 	ID3D11Texture2D* _lAcquiredDesktopImage = nullptr;
+	bool _hasFrameCopy = false;
+	// The duplication frame is held until just before the next AcquireNextFrame.
+	bool _frameHeld = false;
 	vector<string> _screens;
 
 	UINT _currentScreen = 0;
@@ -115,6 +127,11 @@ private:
 	// Windows Graphics Capture
 	CaptureMethod _captureMethod = CaptureMethod::DesktopDupl;
 	WGCapture _wgCapture;
+
+	// Auto mode: switch to WGC only after DXGI keeps failing, then stay there
+	// until the capture settings change, so the stream never mixes sources.
+	bool _autoUsingWGC = false;
+	int _autoDuplFailures = 0;
 };
 
 

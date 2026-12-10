@@ -30,6 +30,7 @@
 #include "Widgets/ChatWidget.h"
 #include "Widgets/LogWidget.h"
 #include "Widgets/GuestListWidget.h"
+#include "Widgets/GuestConnectionWidget.h"
 #include "Widgets/GamepadsWidget.h"
 #include "Widgets/StylePickerWidget.h"
 #include "Widgets/AudioSettingsWidget.h"
@@ -252,6 +253,7 @@ int CALLBACK WinMain(_In_ HINSTANCE hInstance, _In_ HINSTANCE hPrevInstance, _In
     LoginWidget loginWindow(g_hosting, hostSettingsWindow);
     LogWidget logWindow(g_hosting);
     GuestListWidget guestsWindow(g_hosting);
+    GuestConnectionWidget guestConnectionWindow(g_hosting);
     GamepadsWidget gamepadsWindow(g_hosting);
     AudioSettingsWidget audioSettingswidget(g_hosting);
     VideoWidget videoWidget(g_hosting);
@@ -416,6 +418,7 @@ int CALLBACK WinMain(_In_ HINSTANCE hInstance, _In_ HINSTANCE hPrevInstance, _In
             if (showChat)               chatWindow.render(showChat);
             if (showLog)                logWindow.render(showLog);
             if (showGuests)             guestsWindow.render(showGuests);
+            guestConnectionWindow.render(); // Opened from the guest list; hides itself when closed
             if (showGamepads)           gamepadsWindow.render(showGamepads);
             if (showMasterOfPuppets)    masterOfPuppets.render(showMasterOfPuppets);
             if (showAudio)              audioSettingswidget.render(showAudio);

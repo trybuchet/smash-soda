@@ -60,6 +60,18 @@ tasks:
     cmds:
       - powershell -NoProfile -ExecutionPolicy Bypass -File "{{.TASKFILE_DIR}}/SetupPrivateConfig.ps1"
 
+  glass:build:
+    summary: Builds Smash Glass (build/smash_glass), staged as overlay\SmashGlass.exe in every Smash Soda build
+    platforms: [windows]
+    dir: '{{.TASKFILE_DIR}}/../smash_glass'
+    env:
+      GOWORK: off
+    preconditions:
+      - sh: test -f "{{.TASKFILE_DIR}}/../smash_glass/Taskfile.yml"
+        msg: "Smash Glass is not cloned at build/smash_glass. Initialize that submodule first."
+    cmds:
+      - wails3 task --taskfile Taskfile.yml build
+
   configure:
     summary: Configures the Smash Soda CMake project
     platforms: [windows]
@@ -81,6 +93,7 @@ tasks:
           API_URL: '{{.API_URL | default ""}}'
       - task: configure
       - cmake --build "{{.BUILD_DIR}}" --config "{{.CONFIG}}" --parallel
+      - task: glass:build
       - powershell -NoProfile -ExecutionPolicy Bypass -File "{{.TASKFILE_DIR}}/../../utils/smashSodaBuild.ps1" -Mode stage -Source "{{.SOURCE}}" -Configuration "{{.CONFIG}}" -Architecture "{{.ARCH}}"
 
   build:dev:
@@ -93,6 +106,7 @@ tasks:
           API_URL: '{{.API_URL | default ""}}'
       - task: configure
       - cmake --build "{{.BUILD_DIR}}" --config RelWithDebInfo --parallel
+      - task: glass:build
       - powershell -NoProfile -ExecutionPolicy Bypass -File "{{.TASKFILE_DIR}}/../../utils/smashSodaBuild.ps1" -Mode stage -Source local -Configuration RelWithDebInfo -Architecture "{{.ARCH}}"
       - powershell -NoProfile -Command "Set-Location -LiteralPath '{{.TASKFILE_DIR}}\..\..\bin\smash_soda\dev'; & '.\SmashSoda.exe'"
 
@@ -106,6 +120,7 @@ tasks:
           API_URL: '{{.API_URL | default ""}}'
       - task: configure
       - cmake --build "{{.BUILD_DIR}}" --config RelWithDebInfo --parallel
+      - task: glass:build
       - powershell -NoProfile -ExecutionPolicy Bypass -File "{{.TASKFILE_DIR}}/../../utils/smashSodaBuild.ps1" -Mode stage -Source staging -Configuration RelWithDebInfo -Architecture "{{.ARCH}}"
       - powershell -NoProfile -Command "Set-Location -LiteralPath '{{.TASKFILE_DIR}}\..\..\bin\smash_soda\staging'; & '.\SmashSoda.exe'"
 
@@ -119,6 +134,7 @@ tasks:
           API_URL: '{{.API_URL | default ""}}'
       - task: configure
       - cmake --build "{{.BUILD_DIR}}" --config Debug --parallel
+      - task: glass:build
       - powershell -NoProfile -ExecutionPolicy Bypass -File "{{.TASKFILE_DIR}}/../../utils/smashSodaBuild.ps1" -Mode stage -Source local -Configuration Debug -Architecture "{{.ARCH}}"
 
   zip:

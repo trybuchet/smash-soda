@@ -3,6 +3,8 @@
 #include "services/InputControlService.h"
 #include "services/GuestStateStore.h"
 #include <deque>
+#include <Windows.h>
+#include <timeapi.h>
 
 // Soda Arcade room snapshots: one shortly after the room is listed (so it has a
 // thumbnail), then a new one every 10 minutes.
@@ -889,6 +891,11 @@ void Hosting::liveStreamMedia() {
 	_mediaMutex.lock();
 	_isMediaThreadRunning = true;
 
+	// Since Windows 10 2004 each process gets the default ~15.6 ms timer unless
+	// it asks for more, which turned the 4 ms loop below into ~64 Hz and
+	// captured high refresh rate displays with an uneven cadence.
+	const bool highResTimer = timeBeginPeriod(1) == TIMERR_NOERROR;
+
 	static uint32_t sleepTimeMs = 4;
 	_mediaClock.setDuration(sleepTimeMs);
 	_mediaClock.start();
@@ -1045,6 +1052,10 @@ void Hosting::liveStreamMedia() {
 		{
 			Sleep(sleepTimeMs);
 		}
+	}
+
+	if (highResTimer) {
+		timeEndPeriod(1);
 	}
 
 	_isMediaThreadRunning = false;

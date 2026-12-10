@@ -1,4 +1,5 @@
 ﻿#include "GuestList.h"
+#include <chrono>
 
 // Singleton instance (Meyer's singleton pattern)
 static GuestList _guestListInstance;
@@ -124,8 +125,14 @@ const bool GuestList::find(string targetName, Guest* result) {
 	return found;
 }
 
+int64_t GuestList::netNowMs()
+{
+	return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 MyMetrics GuestList::getMetrics(uint32_t id)
 {
+	lock_guard<mutex> lock(_metricsMutex.m);
 	auto it = _metrics.find(id);
 	if (it != _metrics.end()) {
 		return it->second;
@@ -134,38 +141,88 @@ MyMetrics GuestList::getMetrics(uint32_t id)
 	return defaultValues;
 }
 
+vector<GuestNetSample> GuestList::getNetHistory(uint32_t id)
+{
+	lock_guard<mutex> lock(_metricsMutex.m);
+	auto it = _netHistory.find(id);
+	if (it == _netHistory.end()) {
+		return {};
+	}
+	return vector<GuestNetSample>(it->second.begin(), it->second.end());
+}
+
 void GuestList::deleteMetrics(uint32_t id)
 {
+	lock_guard<mutex> lock(_metricsMutex.m);
 	_metrics.erase(id);
+	_netHistory.erase(id);
 }
 
 void GuestList::updateMetrics(ParsecGuest* guests, int guestCount)
 {
-	for (size_t i = 0; i < guestCount; i++)
+	const int64_t now = netNowMs();
+	lock_guard<mutex> lock(_metricsMutex.m);
+	for (int i = 0; i < guestCount; i++)
 	{
+		const ParsecMetrics& fresh = guests[i].metrics[0];
 		auto it = _metrics.find(guests[i].id);
-		if (it != _metrics.end())
+		if (it == _metrics.end())
 		{
-			if (guests[i].metrics[0].slowRTs > it->second.metrics.slowRTs)
-				it->second.congested = 2;
-			else if (guests[i].metrics[0].fastRTs > it->second.metrics.fastRTs)
-				it->second.congested = 1;
-			else
-				it->second.congested = 0;
-			it->second.metrics.bitrate = guests[i].metrics[0].bitrate;
-			it->second.metrics.decodeLatency = guests[i].metrics[0].decodeLatency;
-			it->second.metrics.encodeLatency = guests[i].metrics[0].encodeLatency;
-			it->second.metrics.fastRTs = guests[i].metrics[0].fastRTs;
-			it->second.metrics.networkLatency = guests[i].metrics[0].networkLatency;
-			it->second.metrics.packetsSent = guests[i].metrics[0].packetsSent;
-			it->second.metrics.queuedFrames = guests[i].metrics[0].queuedFrames;
-			it->second.metrics.slowRTs = guests[i].metrics[0].slowRTs;
-			++it->second.averageNetworkLatencySize;
-			it->second.averageNetworkLatency = it->second.averageNetworkLatency + (guests[i].metrics[0].networkLatency - it->second.averageNetworkLatency) / it->second.averageNetworkLatencySize;
+			// First poll: a baseline for the cumulative counters, not yet a sample.
+			MyMetrics m;
+			m.metrics = fresh;
+			m.connectedAtMs = now;
+			m.peakNetworkLatency = fresh.networkLatency;
+			_metrics.emplace(guests[i].id, m);
+			continue;
 		}
+
+		MyMetrics& m = it->second;
+		const ParsecMetrics previous = m.metrics;
+
+		if (fresh.slowRTs > previous.slowRTs)
+			m.congested = 2;
+		else if (fresh.fastRTs > previous.fastRTs)
+			m.congested = 1;
 		else
+			m.congested = 0;
+
+		GuestNetSample sample;
+		sample.atMs = now;
+		sample.latencyMs = fresh.networkLatency;
+		sample.bitrateMbps = fresh.bitrate;
+		sample.encodeMs = fresh.encodeLatency;
+		sample.decodeMs = fresh.decodeLatency;
+		sample.queuedFrames = fresh.queuedFrames;
+
+		// Counters only go up during a connection; if any went down, treat
+		// this poll as a new baseline rather than a huge bogus delta.
+		if (fresh.packetsSent >= previous.packetsSent &&
+			fresh.fastRTs >= previous.fastRTs &&
+			fresh.slowRTs >= previous.slowRTs)
 		{
-			_metrics.insert(pair<uint32_t, MyMetrics>(guests[i].id, { guests[i].metrics[0] } ));
+			const uint32_t sent = fresh.packetsSent - previous.packetsSent;
+			const uint32_t fast = fresh.fastRTs - previous.fastRTs;
+			const uint32_t slow = fresh.slowRTs - previous.slowRTs;
+			sample.sendingVideo = sent > 0;
+			if (sent > 0) {
+				sample.resentPercent = (std::min)(100.0f, 100.0f * static_cast<float>(fast + slow) / static_cast<float>(sent));
+				sample.slowResentPercent = (std::min)(100.0f, 100.0f * static_cast<float>(slow) / static_cast<float>(sent));
+			}
+			if (slow > 0) {
+				++m.resendSpikes;
+			}
+		}
+
+		m.metrics = fresh;
+		++m.averageNetworkLatencySize;
+		m.averageNetworkLatency = m.averageNetworkLatency + (fresh.networkLatency - m.averageNetworkLatency) / m.averageNetworkLatencySize;
+		m.peakNetworkLatency = (std::max)(m.peakNetworkLatency, fresh.networkLatency);
+
+		deque<GuestNetSample>& history = _netHistory[guests[i].id];
+		history.push_back(sample);
+		while (!history.empty() && now - history.front().atMs > GUEST_NET_HISTORY_MS) {
+			history.pop_front();
 		}
 	}
 }

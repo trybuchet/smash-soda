@@ -83,9 +83,58 @@ float4 PSMain(PS_INPUT input) : SV_TARGET {
 
 void DX11::clear()
 {
+	releaseHeldFrame();
 	SAFE_RELEASE(_deskDupl);
 	SAFE_RELEASE(_lAcquiredDesktopImage);
+	_hasFrameCopy = false;
 	releaseScaledRenderTarget();
+}
+
+void DX11::releaseHeldFrame()
+{
+	if (_frameHeld && _deskDupl)
+	{
+		_deskDupl->ReleaseFrame();
+	}
+	_frameHeld = false;
+}
+
+// Creates (or recreates on a size/format change) the texture the desktop
+// frame is copied into. It is readable by the Lanczos scaler and by Parsec.
+bool DX11::ensureFrameCopy(ID3D11Texture2D* source)
+{
+	D3D11_TEXTURE2D_DESC srcDesc;
+	source->GetDesc(&srcDesc);
+
+	if (_lAcquiredDesktopImage)
+	{
+		D3D11_TEXTURE2D_DESC copyDesc;
+		_lAcquiredDesktopImage->GetDesc(&copyDesc);
+		if (copyDesc.Width == srcDesc.Width && copyDesc.Height == srcDesc.Height && copyDesc.Format == srcDesc.Format)
+		{
+			return true;
+		}
+		SAFE_RELEASE(_lAcquiredDesktopImage);
+		_hasFrameCopy = false;
+	}
+
+	D3D11_TEXTURE2D_DESC desc = {};
+	desc.Width = srcDesc.Width;
+	desc.Height = srcDesc.Height;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = srcDesc.Format;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+	return SUCCEEDED(_device->CreateTexture2D(&desc, nullptr, &_lAcquiredDesktopImage));
+}
+
+void DX11::resetAutoCapture()
+{
+	_autoUsingWGC = false;
+	_autoDuplFailures = 0;
 }
 
 void DX11::releaseScaledRenderTarget()
@@ -235,6 +284,7 @@ void DX11::enumGPUS()
 bool DX11::init()
 {
 	_wgCapture.stop();
+	resetAutoCapture();
 	_currentScreen = Config::cfg.video.monitor;
 	_currentGPU = Config::cfg.video.adapter;
 	_captureMethod = (CaptureMethod)Config::cfg.video.captureMethod;
@@ -282,20 +332,44 @@ bool DX11::captureScreen(ParsecDSO* ps)
 
 	if (_captureMethod == CaptureMethod::DesktopDupl)
 	{
-		return captureScreenDupl(ps);
+		return captureScreenDupl(ps) == CaptureResult::Submitted;
 	}
 
-	// Auto mode prefers DXGI duplication and only falls back to WGC when needed.
-	if (captureScreenDupl(ps))
+	// Auto mode prefers DXGI duplication. A timeout only means no new frame
+	// yet, so it must never fall back: interleaving DXGI and WGC frames (which
+	// differ in age and cursor) flickers, worst at 120-240 Hz where frames
+	// arrive around the 4 ms timeout. Switch only after DXGI keeps failing,
+	// e.g. an exclusive fullscreen game, and then stay on WGC.
+	const int AUTO_FALLBACK_FAILURES = 3;
+	if (!_autoUsingWGC)
+	{
+		CaptureResult result = captureScreenDupl(ps);
+		if (result != CaptureResult::Failed)
+		{
+			_autoDuplFailures = 0;
+			return result == CaptureResult::Submitted;
+		}
+		if (++_autoDuplFailures < AUTO_FALLBACK_FAILURES || !WGCapture::isSupported())
+		{
+			return false;
+		}
+
+		_mutex.lock();
+		releaseHeldFrame();
+		_mutex.unlock();
+		_autoUsingWGC = true;
+	}
+
+	if (captureScreenWGC(ps))
 	{
 		return true;
 	}
 
-	if (WGCapture::isSupported())
+	// WGC could not start either: go back to retrying DXGI.
+	if (!_wgCapture.isActive())
 	{
-		return captureScreenWGC(ps);
+		resetAutoCapture();
 	}
-
 	return false;
 }
 
@@ -336,50 +410,73 @@ bool DX11::captureScreenWGC(ParsecDSO* ps)
 	return true;
 }
 
-bool DX11::captureScreenDupl(ParsecDSO* ps)
+DX11::CaptureResult DX11::captureScreenDupl(ParsecDSO* ps)
 {
 	if (!_deskDupl)
 	{
 		if (!clearAndRecover())
 		{
-			return false;
+			return CaptureResult::Failed;
 		}
 	}
 
 	_mutex.lock();
+
+	if (!_deskDupl)
+	{
+		_mutex.unlock();
+		return CaptureResult::Failed;
+	}
+
+	// Hold each frame until just before acquiring the next (Microsoft's
+	// recommended pattern), so Windows does not overwrite the surface while
+	// GPU work that reads it may still be queued.
+	releaseHeldFrame();
 
 	HRESULT hr;
 	IDXGIResource* lDesktopResource = nullptr;
 	DXGI_OUTDUPL_FRAME_INFO lFrameInfo;
 
 	hr = _deskDupl->AcquireNextFrame(4, &lFrameInfo, &lDesktopResource);
-	if (FAILED(hr)) {
-		if (lDesktopResource != nullptr) {
-			lDesktopResource->Release();
-			_deskDupl->ReleaseFrame();
-		}
-
-		_mutex.unlock();
-		if (hr != DXGI_ERROR_WAIT_TIMEOUT)
-		{
-			clearAndRecover();
-		}
-
-		return false;
-	}
-
-	SAFE_RELEASE(_lAcquiredDesktopImage);
-
-	hr = lDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&_lAcquiredDesktopImage);
-	lDesktopResource->Release();
-	lDesktopResource = nullptr;
-
-	if (FAILED(hr) || _lAcquiredDesktopImage == nullptr)
+	if (hr == DXGI_ERROR_WAIT_TIMEOUT)
 	{
-		_deskDupl->ReleaseFrame();
+		SAFE_RELEASE(lDesktopResource);
 		_mutex.unlock();
-		return false;
+		return CaptureResult::NoNewFrame;
 	}
+	if (FAILED(hr))
+	{
+		SAFE_RELEASE(lDesktopResource);
+		_mutex.unlock();
+		clearAndRecover();
+		return CaptureResult::Failed;
+	}
+	_frameHeld = true;
+
+	// LastPresentTime 0 means only the cursor changed: the desktop image is
+	// not new, so keep the last copy rather than resubmitting this surface.
+	if (lFrameInfo.LastPresentTime.QuadPart == 0 && _hasFrameCopy)
+	{
+		SAFE_RELEASE(lDesktopResource);
+		_mutex.unlock();
+		return CaptureResult::NoNewFrame;
+	}
+
+	ID3D11Texture2D* desktopImage = nullptr;
+	hr = lDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&desktopImage);
+	SAFE_RELEASE(lDesktopResource);
+
+	if (FAILED(hr) || desktopImage == nullptr || !ensureFrameCopy(desktopImage))
+	{
+		SAFE_RELEASE(desktopImage);
+		_mutex.unlock();
+		return CaptureResult::NoNewFrame;
+	}
+
+	// Scale and submit from Smash Soda's own copy, never the Windows-owned surface.
+	_context->CopyResource(_lAcquiredDesktopImage, desktopImage);
+	SAFE_RELEASE(desktopImage);
+	_hasFrameCopy = true;
 
 	ID3D11Texture2D* frameToSubmit = _lAcquiredDesktopImage;
 	if (isScalingEnabled())
@@ -393,10 +490,11 @@ bool DX11::captureScreenDupl(ParsecDSO* ps)
 
 	ParsecHostD3D11SubmitFrame(ps, 0, _device, _context, frameToSubmit);
 
-	_deskDupl->ReleaseFrame();
+	// Send the copy to the GPU before the frame is released next iteration.
+	_context->Flush();
 
 	_mutex.unlock();
-	return true;
+	return CaptureResult::Submitted;
 }
 
 HMONITOR DX11::getMonitorHandle()
@@ -435,6 +533,7 @@ void DX11::setScreen(UINT index)
 	if (index < _screens.size())
 	{
 		_wgCapture.stop();
+		resetAutoCapture();
 		_currentScreen = index;
 		Config::cfg.video.monitor = index;
 		Config::cfg.Save();
@@ -687,6 +786,7 @@ vector<uint8_t> DX11::getScreenshot(int& width, int& height)
 				if (!_deskDupl) { _mutex.unlock(); return {}; }
 			}
 
+			releaseHeldFrame();
 			DXGI_OUTDUPL_FRAME_INFO frameInfo;
 			IDXGIResource* desktopResource = nullptr;
 			HRESULT hr = _deskDupl->AcquireNextFrame(100, &frameInfo, &desktopResource);
@@ -734,6 +834,7 @@ void DX11::setCaptureMethod(CaptureMethod method)
 {
 	if (_captureMethod == method) return;
 	_wgCapture.stop();
+	resetAutoCapture();
 	_captureMethod = method;
 	Config::cfg.video.captureMethod = (unsigned int)method;
 	Config::cfg.Save();

@@ -222,6 +222,14 @@ ID3D11Texture2D* WGCapture::acquireFrame()
 		if (!frame)
 			return _impl->stagingTexture;
 
+		// At high refresh rates the pool fills between polls; drop older
+		// frames so the newest one is submitted instead of one that is stale.
+		while (auto newer = _impl->framePool.TryGetNextFrame())
+		{
+			frame.Close();
+			frame = newer;
+		}
+
 		auto surface = frame.Surface();
 		auto contentSize = frame.ContentSize();
 
@@ -251,6 +259,8 @@ ID3D11Texture2D* WGCapture::acquireFrame()
 				_impl->d3dContext->CopySubresourceRegion(
 					_impl->stagingTexture, 0, 0, 0, 0,
 					frameTexture, 0, &box);
+				// Send the copy to the GPU before frame.Close() hands the surface back.
+				_impl->d3dContext->Flush();
 			}
 			frameTexture->Release();
 		}
